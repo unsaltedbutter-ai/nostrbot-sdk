@@ -101,3 +101,42 @@ def test_prune_every_default_does_not_misbehave() -> None:
         assert d.check_and_add(f"key{i}") is False
     for i in range(10):
         assert d.check_and_add(f"key{i}") is True
+
+
+# -- persistence (state_path) --------------------------------------------------
+
+
+def test_state_path_persists_across_instances(tmp_path) -> None:
+    """A cold start must still recognise event ids seen before the restart."""
+    path = tmp_path / "dedup.json"
+    first: Dedup[str] = Dedup(ttl_seconds=600, state_path=path)
+    assert first.check_and_add("evt-1") is False
+    assert path.exists()
+
+    second: Dedup[str] = Dedup(ttl_seconds=600, state_path=path)
+    assert second.check_and_add("evt-1") is True
+    assert second.check_and_add("evt-2") is False
+
+
+def test_state_path_drops_entries_past_ttl_on_load(tmp_path) -> None:
+    path = tmp_path / "dedup.json"
+    path.write_text('{"stale": 7200.0, "fresh": 5.0}')
+
+    d: Dedup[str] = Dedup(ttl_seconds=600, state_path=path)
+    assert d.check_and_add("stale") is False  # expired -> treated as new
+    assert d.check_and_add("fresh") is True
+
+
+def test_state_path_survives_corrupt_file(tmp_path) -> None:
+    path = tmp_path / "dedup.json"
+    path.write_text("{not json")
+
+    d: Dedup[str] = Dedup(ttl_seconds=600, state_path=path)
+    assert d.check_and_add("evt-1") is False
+    assert path.read_text().startswith("{")  # rewritten on the next save
+
+
+def test_without_state_path_nothing_is_written(tmp_path) -> None:
+    d: Dedup[str] = Dedup(ttl_seconds=600)
+    assert d.check_and_add("evt-1") is False
+    assert list(tmp_path.iterdir()) == []

@@ -14,8 +14,14 @@ Both behaviors are the same generic class with different key types and TTLs.
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import time
+from pathlib import Path
 from typing import Generic, Hashable, TypeVar
+
+log = logging.getLogger(__name__)
 
 K = TypeVar("K", bound=Hashable)
 
@@ -32,11 +38,21 @@ class Dedup(Generic[K]):
     long-running bots; it is not a correctness mechanism.
     """
 
-    def __init__(self, ttl_seconds: float, prune_every: int = 50) -> None:
+    def __init__(
+        self,
+        ttl_seconds: float,
+        prune_every: int = 50,
+        state_path: str | Path | None = None,
+    ) -> None:
         self._ttl = ttl_seconds
         self._prune_every = prune_every
         self._seen: dict[K, float] = {}
         self._call_count = 0
+        #: Optional JSON file that makes the set survive a process restart.
+        #: Only string keys are serialisable, so this is for the event-id
+        #: dedup -- never the (sender, content) tuple dedup.
+        self._state_path = Path(state_path).expanduser() if state_path else None
+        self._load()
 
     def check_and_add(self, key: K) -> bool:
         """Atomic check-and-set.
@@ -53,6 +69,7 @@ class Dedup(Generic[K]):
         if ts is not None and now - ts < self._ttl:
             return True
         self._seen[key] = now
+        self._save()
         return False
 
     def forget(self, key: K) -> None:
@@ -69,6 +86,53 @@ class Dedup(Generic[K]):
         stale = [k for k, ts in self._seen.items() if ts < cutoff]
         for k in stale:
             del self._seen[k]
+        if stale:
+            self._save()
+
+    def _load(self) -> None:
+        """Restore the set from `state_path`, dropping entries past the TTL.
+
+        Ages are stored relative to save time, not as monotonic stamps, so a
+        reboot does not make every entry look ancient (or future-dated).
+        """
+        if self._state_path is None:
+            return
+        try:
+            raw = json.loads(self._state_path.read_text())
+        except FileNotFoundError:
+            return
+        except Exception:
+            log.warning("Could not read dedup state %s; starting empty",
+                        self._state_path, exc_info=True)
+            return
+        now = time.monotonic()
+        restored = 0
+        for key, age in raw.items():
+            try:
+                age = float(age)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= age < self._ttl:
+                self._seen[key] = now - age
+                restored += 1
+        if restored:
+            log.info("Restored %d dedup entries from %s", restored,
+                     self._state_path)
+
+    def _save(self) -> None:
+        """Atomically persist the set. No-op without a `state_path`."""
+        if self._state_path is None:
+            return
+        now = time.monotonic()
+        payload = {k: now - ts for k, ts in self._seen.items()}
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_name(self._state_path.name + ".tmp")
+            tmp.write_text(json.dumps(payload))
+            os.replace(tmp, self._state_path)
+        except Exception:
+            log.warning("Could not persist dedup state %s", self._state_path,
+                        exc_info=True)
 
     def __len__(self) -> int:
         return len(self._seen)
