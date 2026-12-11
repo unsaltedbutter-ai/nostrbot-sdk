@@ -167,8 +167,22 @@ class NostrBotConfig:
     dm_expiry_seconds: int = 7 * 24 * 3600
     """NIP-40 expiration on outbound DMs. Default 7 days."""
 
-    dedup_event_ttl_seconds: float = 600.0
-    """How long an event_id is remembered to suppress relay redelivery."""
+    dedup_event_ttl_seconds: float = 50 * 3600.0
+    """How long an event_id is remembered to suppress relay redelivery.
+
+    Must cover the gift-wrap replay window (49 h by default), not just the
+    seconds a relay takes to redeliver: with a real `gift_wrap_replay_limit`
+    every reconnect replays up to 49 h of stored wraps, and anything the
+    dedup has forgotten would be handled a second time.
+    """
+
+    dedup_state_path: str | None = None
+    """Optional JSON file that persists the event-id dedup across restarts.
+
+    Without it the replay window is only safe for the lifetime of the
+    process: a cold start re-reads 49 h of wraps with an empty dedup set and
+    re-answers them. Set this to a per-bot file to make replay idempotent.
+    """
 
     dedup_content_ttl_seconds: float = 30.0
     """How long a (sender, content) pair is remembered to suppress the same
@@ -207,7 +221,12 @@ class NostrBotConfig:
     """Maximum seconds without consuming a notification frame (events, EOSE,
     NOTICE, anything the notification loop yields) before health_check()
     reports the bot unhealthy. None (the default) disables stall detection,
-    preserving the pre-0.6.0 behavior."""
+    preserving the pre-0.6.0 behavior. An idle-but-healthy bot trips this too,
+    so the check probes the relays with a REQ/EOSE round-trip before failing."""
+
+    probe_timeout_seconds: float = 15.0
+    """How long the liveness probe waits for the EOSE that proves the socket
+    still round-trips a REQ. Only used when `watchdog_stall_seconds` trips."""
 
     nip42_auth: bool = True
     """Answer NIP-42 AUTH challenges from relays with a signed kind-22242
@@ -218,13 +237,22 @@ class NostrBotConfig:
     """Lookback window (`.since`) on the kind-1059 gift-wrap subscription
     filter. NIP-59 randomizes gift-wrap created_at up to 48 hours back, so
     the window must be at least that or backdated DMs are dropped — the
-    default adds one hour of boundary slack. Purpose: relays disagree on
-    `limit: 0` semantics (nos.lol serves zero stored events and only live
-    frames; others treat 0 as unlimited). On the unlimited-replay kind, this
-    window caps how much history a fresh subscriber receives; the SDK's
-    dedup absorbs the remainder. Verified empirically on nos.lol
-    (2026-10-31): limit:0 with no since serves no stored events and live
-    delivery is unaffected; the since guard is insurance for other relays."""
+    default adds one hour of boundary slack. This window only does anything
+    when the relay actually runs the query, i.e. when
+    `gift_wrap_replay_limit` is non-zero."""
+
+    gift_wrap_replay_limit: int = 500
+    """`.limit()` on the kind-1059 gift-wrap subscription filter.
+
+    Must be a real number, never 0. nostr-rs-relay skips the database
+    entirely when every filter in a REQ carries `limit: 0`
+    (`subscription.rs: needs_historical_events` returns false), so a
+    limit-0 subscription is live-frames-only: anything that arrives while
+    the socket is down, reconnecting, or zombie is stored by the relay and
+    then never delivered, and the `.since()` lookback above buys nothing
+    because the query never runs. 500 comfortably covers 49 hours of a
+    personal inbox; the relay's `max_limit` is unset, so it is honored.
+    """
 
 
 class NostrBot:
@@ -252,6 +280,7 @@ class NostrBot:
 
         self._dedup_event: Dedup[str] = Dedup(
             ttl_seconds=config.dedup_event_ttl_seconds,
+            state_path=config.dedup_state_path,
         )
         self._dedup_content: Dedup[tuple[str, str]] = Dedup(
             ttl_seconds=config.dedup_content_ttl_seconds,
@@ -595,13 +624,13 @@ class NostrBot:
         # 3. Subscribe.
         #    Kind 4 + 9735: .since(now) is safe.
         #    Kind 1059: NIP-17 (NIP-59) randomizes created_at up to 48h back,
-        #    so .since(now) drops real DMs. The filter pairs .limit(0) with a
-        #    bounded .since() lookback window: on nos.lol-style relays
-        #    limit:0 alone means "zero stored events, live frames only"
-        #    (verified empirically 2026-10-31); on relays that read limit:0
-        #    as "unlimited", the since window caps replay to
-        #    gift_wrap_lookback_seconds instead of the relay's full
-        #    retention, and the dedup cache absorbs the rest.
+        #    so .since(now) drops real DMs. The filter therefore needs the
+        #    full lookback window AND a real limit: nostr-rs-relay does not
+        #    query the database at all when every filter has limit:0
+        #    (subscription.rs: needs_historical_events), so limit:0 makes the
+        #    subscription live-frames-only and every reconnect silently loses
+        #    whatever arrived while the socket was down. The dedup set (now
+        #    persisted via dedup_state_path) absorbs the replay.
         self._start_time = Timestamp.now()
         bot_pk = self._keys.public_key()
 
@@ -619,7 +648,7 @@ class NostrBot:
             .pubkey(bot_pk)
             .kind(Kind.from_std(KindStandard.GIFT_WRAP))
             .since(gift_wrap_since)
-            .limit(0)
+            .limit(self._config.gift_wrap_replay_limit)
         )
         # Open the notification stream BEFORE subscribing: notifications()
         # only delivers what arrives after the call, so subscribing first
@@ -755,15 +784,62 @@ class NostrBot:
             if stall_seconds is not None:
                 idle_for = time.monotonic() - self.last_activity_monotonic
                 if idle_for > stall_seconds:
-                    log.warning(
-                        "Notification loop stalled: no frame consumed for "
-                        "%.0fs (limit %.0fs)", idle_for, stall_seconds,
-                    )
-                    return False
+                    # Idle is not the same as stalled. A relay with no traffic
+                    # sends no frames, so an idle timer alone restarts healthy
+                    # bots forever (and each restart is a no-backfill window).
+                    # Prove the socket still round-trips a REQ first.
+                    if await self._probe_relays():
+                        self.last_activity_monotonic = time.monotonic()
+                    else:
+                        log.warning(
+                            "Notification loop stalled: no frame consumed for "
+                            "%.0fs (limit %.0fs) and the liveness probe failed",
+                            idle_for, stall_seconds,
+                        )
+                        return False
             return True
         except Exception:
             log.exception("health_check inspection failed; reporting unhealthy")
             return False
+
+    async def _probe_relays(self) -> bool:
+        """True when a REQ/EOSE round-trip completes within the probe timeout.
+
+        The filter matches nothing (the bot's own kind-4 events since now), so
+        the only frame it can produce is EOSE -- which the notification loop
+        records as a MESSAGE notification, refreshing
+        `last_activity_monotonic`. A zombie socket accepts the REQ locally and
+        never answers, so the wait times out and the bot is reported unhealthy.
+        """
+        if self._client is None:
+            return False
+        before = self.last_activity_monotonic
+        sub_id: str | None = None
+        try:
+            out = await self._client.subscribe(ReqTarget.auto([
+                Filter()
+                .pubkey(self._keys.public_key())
+                .kind(Kind(4))
+                .since(Timestamp.now()),
+            ]))
+            sub_id = getattr(out, "id", None)
+            if not getattr(out, "success", None):
+                return False
+            deadline = time.monotonic() + self._config.probe_timeout_seconds
+            while time.monotonic() < deadline:
+                if self.last_activity_monotonic > before:
+                    return True
+                await asyncio.sleep(0.25)
+            return False
+        except Exception:
+            log.debug("Liveness probe failed", exc_info=True)
+            return False
+        finally:
+            if sub_id is not None:
+                try:
+                    await self._client.unsubscribe(sub_id)
+                except Exception:
+                    log.debug("Probe unsubscribe failed", exc_info=True)
 
     async def restart(self) -> None:
         """Soft reconnect: tear down the loop/client, settle, then reconnect.

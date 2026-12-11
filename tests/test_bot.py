@@ -884,6 +884,102 @@ async def test_health_check_false_when_stall_threshold_exceeded(bot) -> None:
         await _reap(task)
 
 
+# -- watchdog: liveness probe --------------------------------------------------
+
+
+async def test_health_check_probes_before_failing_when_idle(bot) -> None:
+    """Idle is not stalled: a successful probe keeps the bot healthy."""
+    bot._config = NostrBotConfig(
+        nsec=bot._config.nsec,
+        relays=bot._config.relays,
+        watchdog_stall_seconds=5.0,
+    )
+    task = await _health_bot(bot)
+    bot.last_activity_monotonic = time.monotonic() - 6.0
+    bot._probe_relays = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    try:
+        assert await bot.health_check() is True
+        # A successful probe resets the idle clock, so the next poll is cheap.
+        assert time.monotonic() - bot.last_activity_monotonic < 1.0
+        bot._probe_relays.assert_awaited_once()
+    finally:
+        await _reap(task)
+
+
+async def test_health_check_false_when_idle_and_probe_fails(bot) -> None:
+    bot._config = NostrBotConfig(
+        nsec=bot._config.nsec,
+        relays=bot._config.relays,
+        watchdog_stall_seconds=5.0,
+    )
+    task = await _health_bot(bot)
+    bot.last_activity_monotonic = time.monotonic() - 6.0
+    bot._probe_relays = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    try:
+        assert await bot.health_check() is False
+    finally:
+        await _reap(task)
+
+
+async def test_probe_relays_true_when_eose_arrives(bot) -> None:
+    """A REQ that provokes EOSE proves the socket is not a zombie."""
+    bot._config = NostrBotConfig(
+        nsec=bot._config.nsec,
+        relays=bot._config.relays,
+        probe_timeout_seconds=1.0,
+    )
+
+    async def _subscribe(_target):
+        # EOSE lands as a MESSAGE notification, refreshing the heartbeat.
+        bot.last_activity_monotonic = time.monotonic()
+        out = MagicMock()
+        out.id = "probe-sub"
+        out.success = [RelayUrl.parse("wss://relay.example/")]
+        return out
+
+    bot._client.subscribe = AsyncMock(side_effect=_subscribe)
+    bot._client.unsubscribe = AsyncMock(return_value=True)
+    bot.last_activity_monotonic = time.monotonic() - 100.0
+
+    assert await bot._probe_relays() is True
+    bot._client.unsubscribe.assert_awaited_once_with("probe-sub")
+
+
+async def test_probe_relays_false_when_no_frame_arrives(bot) -> None:
+    """A zombie socket accepts the REQ locally and never answers."""
+    bot._config = NostrBotConfig(
+        nsec=bot._config.nsec,
+        relays=bot._config.relays,
+        probe_timeout_seconds=0.3,
+    )
+    out = MagicMock()
+    out.id = "probe-sub"
+    out.success = [RelayUrl.parse("wss://relay.example/")]
+    bot._client.subscribe = AsyncMock(return_value=out)
+    bot._client.unsubscribe = AsyncMock(return_value=True)
+    bot.last_activity_monotonic = time.monotonic() - 100.0
+
+    assert await bot._probe_relays() is False
+    # The probe subscription is closed either way, so probes don't accumulate.
+    bot._client.unsubscribe.assert_awaited_once_with("probe-sub")
+
+
+async def test_probe_relays_false_when_no_relay_accepts(bot) -> None:
+    bot._config = NostrBotConfig(
+        nsec=bot._config.nsec,
+        relays=bot._config.relays,
+        probe_timeout_seconds=1.0,
+    )
+    out = MagicMock()
+    out.id = "probe-sub"
+    out.success = []
+    bot._client.subscribe = AsyncMock(return_value=out)
+    bot._client.unsubscribe = AsyncMock(return_value=True)
+    bot.last_activity_monotonic = time.monotonic() - 100.0
+
+    assert await bot._probe_relays() is False
+
+
 # -- restart: soft reconnect ---------------------------------------------------
 
 
@@ -931,13 +1027,14 @@ async def test_restart_soft_reconnects_and_republishes(bot, monkeypatch) -> None
 
 
 @pytest.mark.asyncio
-async def test_gift_wrap_subscription_bounds_replay_with_since(bot, monkeypatch) -> None:
-    """The kind-1059 filter pairs limit(0) with a .since lookback window.
+async def test_gift_wrap_subscription_bounds_replay_with_since_and_limit(bot, monkeypatch) -> None:
+    """The kind-1059 filter needs a real limit AND a .since lookback window.
 
-    nos.lol-style relays serve zero stored events for limit:0 (live frames
-    only — verified empirically 2026-10-31), but relays that read limit:0
-    as "unlimited" would replay their whole retention to a fresh subscriber.
-    The window must exceed NIP-59's 48h created_at randomization, or
+    A limit of 0 is not "no limit" on nostr-rs-relay: it skips the database
+    entirely (`needs_historical_events` returns false when every filter has
+    limit 0), so the subscription would be live-frames-only and every
+    reconnect would permanently lose whatever arrived while the socket was
+    down. The window must exceed NIP-59's 48h created_at randomization, or
     since-filtering relays would drop backdated DMs.
     """
     captured: list = []
@@ -962,7 +1059,8 @@ async def test_gift_wrap_subscription_bounds_replay_with_since(bot, monkeypatch)
         payload = json.loads(gift_wraps[0].as_json())
         expected_since = time.time() - bot._config.gift_wrap_lookback_seconds
         assert abs(payload["since"] - expected_since) < 60
-        assert payload["limit"] == 0
+        assert payload["limit"] == bot._config.gift_wrap_replay_limit
+        assert payload["limit"] > 0
     finally:
         await bot.stop()
         assert bot._tasks == []
