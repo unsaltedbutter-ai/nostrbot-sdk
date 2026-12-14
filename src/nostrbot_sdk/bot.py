@@ -987,7 +987,21 @@ class NostrBot:
         sender_pk: PublicKey = unwrapped.sender()
         rumor = unwrapped.rumor()
 
-        if self._start_time and rumor.created_at().as_secs() < self._start_time.as_secs():
+        # Replay gate. A persistent dedup that was actually rehydrated from
+        # disk already makes replay idempotent, so anything inside the
+        # gift-wrap window is fair game -- including DMs that arrived while the
+        # process was down, whose rumor timestamps necessarily predate the
+        # restart. On a first run (no state file yet) or without persistence,
+        # keep the startup gate so a cold start cannot answer the whole replay
+        # window.
+        if self._dedup_event.restored_from_disk:
+            cutoff = int(time.time()) - self._config.gift_wrap_lookback_seconds
+            if rumor.created_at().as_secs() < cutoff:
+                return
+        elif (
+            self._start_time
+            and rumor.created_at().as_secs() < self._start_time.as_secs()
+        ):
             return
         if rumor.kind().as_std() != KindStandard.PRIVATE_DIRECT_MESSAGE:
             return

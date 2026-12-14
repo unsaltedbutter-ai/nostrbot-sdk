@@ -1176,6 +1176,105 @@ async def test_nip17_dm_context_uses_outer_gift_wrap_event_id(bot) -> None:
     assert seen == [(wrap.id().to_hex(), "hello")]
 
 
+async def test_nip17_replay_accepted_when_dedup_was_restored(tmp_path) -> None:
+    """A DM that arrived while the process was down must still be handled.
+
+    Once the dedup has been rehydrated from disk the replay is idempotent, so
+    the startup gate must not drop every wrap whose rumor predates the restart.
+    """
+    from nostr_sdk import Timestamp
+
+    state = tmp_path / "dedup.json"
+    state.write_text(json.dumps({"ab" * 32: 5.0}))  # a previous run persisted
+    b = NostrBot(_mk_config(dedup_state_path=str(state)))
+    _stub_client_methods(b)
+    assert b._dedup_event.restored_from_disk is True
+    sender = Keys.generate()
+    recipient_pk = b.keys.public_key()
+    rumor = (
+        EventBuilder(Kind(14), "hello")
+        .tags([Tag.public_key(recipient_pk)])
+        .custom_created_at(Timestamp.from_secs(int(time.time()) - 3600))
+        .finalize_unsigned(sender.public_key())
+    )
+    wrap = await nip59_make_gift_wrap_async(sender, recipient_pk, rumor)
+    b._start_time = Timestamp.now()  # pretend we just restarted
+
+    seen: list[str] = []
+
+    @b.on_dm
+    async def h(ctx, text):
+        seen.append(text)
+
+    await b._handle_nip17_dm(wrap)
+    assert seen == ["hello"]
+
+
+async def test_nip17_replay_drops_wraps_outside_the_lookback(tmp_path) -> None:
+    """Persistent dedup does not open the door to arbitrarily old wraps."""
+    from nostr_sdk import Timestamp
+
+    state = tmp_path / "dedup.json"
+    state.write_text(json.dumps({"ab" * 32: 5.0}))
+    b = NostrBot(_mk_config(
+        dedup_state_path=str(state),
+        gift_wrap_lookback_seconds=3600,
+    ))
+    _stub_client_methods(b)
+    sender = Keys.generate()
+    recipient_pk = b.keys.public_key()
+    rumor = (
+        EventBuilder(Kind(14), "hello")
+        .tags([Tag.public_key(recipient_pk)])
+        .custom_created_at(Timestamp.from_secs(int(time.time()) - 7200))
+        .finalize_unsigned(sender.public_key())
+    )
+    wrap = await nip59_make_gift_wrap_async(sender, recipient_pk, rumor)
+    b._start_time = Timestamp.now()
+
+    seen: list[str] = []
+
+    @b.on_dm
+    async def h(ctx, text):
+        seen.append(text)
+
+    await b._handle_nip17_dm(wrap)
+    assert seen == []
+
+
+async def test_nip17_first_run_still_gates_on_start_time(tmp_path) -> None:
+    """A configured-but-absent state file is a first run, not history.
+
+    Without restored dedup the bot must not answer the whole replay window.
+    """
+    from nostr_sdk import Timestamp
+
+    b = NostrBot(_mk_config(
+        dedup_state_path=str(tmp_path / "does-not-exist.json"),
+    ))
+    _stub_client_methods(b)
+    assert b._dedup_event.restored_from_disk is False
+    sender = Keys.generate()
+    recipient_pk = b.keys.public_key()
+    rumor = (
+        EventBuilder(Kind(14), "hello")
+        .tags([Tag.public_key(recipient_pk)])
+        .custom_created_at(Timestamp.from_secs(int(time.time()) - 3600))
+        .finalize_unsigned(sender.public_key())
+    )
+    wrap = await nip59_make_gift_wrap_async(sender, recipient_pk, rumor)
+    b._start_time = Timestamp.now()
+
+    seen: list[str] = []
+
+    @b.on_dm
+    async def h(ctx, text):
+        seen.append(text)
+
+    await b._handle_nip17_dm(wrap)
+    assert seen == []
+
+
 # -- heartbeat loop ------------------------------------------------------------
 
 

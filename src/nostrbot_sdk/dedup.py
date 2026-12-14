@@ -52,7 +52,22 @@ class Dedup(Generic[K]):
         #: Only string keys are serialisable, so this is for the event-id
         #: dedup -- never the (sender, content) tuple dedup.
         self._state_path = Path(state_path).expanduser() if state_path else None
+        #: True only when a previous process actually persisted state that we
+        #: read back. A configured-but-absent file means this is a first run,
+        #: so callers must not treat the set as authoritative history.
+        self._restored_from_disk = False
         self._load()
+
+    @property
+    def restored_from_disk(self) -> bool:
+        """Whether this set was rehydrated from a persisted state file.
+
+        A fresh deployment has `state_path` configured but no file yet, so
+        "dedup is persistent" is not the same as "dedup has history". Callers
+        that relax a replay window on the strength of persistence must check
+        this instead of `state_path is not None`.
+        """
+        return self._restored_from_disk
 
     def check_and_add(self, key: K) -> bool:
         """Atomic check-and-set.
@@ -106,6 +121,7 @@ class Dedup(Generic[K]):
                         self._state_path, exc_info=True)
             return
         now = time.monotonic()
+        self._restored_from_disk = True
         restored = 0
         for key, age in raw.items():
             try:
