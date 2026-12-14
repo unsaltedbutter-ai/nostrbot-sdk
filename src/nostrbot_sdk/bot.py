@@ -307,6 +307,7 @@ class NostrBot:
 
         # Handler registry.
         self._dm_handler: DmHandler | None = None
+        self._dm_received_handler: DmHandler | None = None
         self._zap_handler: ZapHandler | None = None
         self._push_handlers: dict[str, PushHandler] = {}
         self._heartbeat_handlers: list[tuple[int, HeartbeatHandler]] = []
@@ -358,6 +359,19 @@ class NostrBot:
     def on_dm(self, fn: DmHandler) -> DmHandler:
         """Register the DM handler. Last call wins."""
         self._dm_handler = fn
+        return fn
+
+    def on_dm_received(self, fn: DmHandler) -> DmHandler:
+        """Register a pre-handler that runs BEFORE the per-sender lock.
+
+        Called for every user DM that survives dedup, before the turn lock
+        is acquired, so an acknowledgement (e.g. a 👀 reply) reaches the
+        sender immediately even while a long turn for that sender is still
+        running. The main `on_dm` handler still runs afterwards, serialized
+        per sender as before. Exceptions are logged and swallowed: a broken
+        pre-handler must never block the turn.
+        """
+        self._dm_received_handler = fn
         return fn
 
     def on_zap(self, fn: ZapHandler) -> ZapHandler:
@@ -1050,6 +1064,19 @@ class NostrBot:
             _bot=self,
             event_id=event_id,
         )
+
+        # Pre-handler runs OUTSIDE the per-sender lock. The lock below is
+        # held for the whole turn, so anything that must reach the sender
+        # promptly (an ack) has to happen here or it waits for the turn.
+        if self._dm_received_handler is not None:
+            try:
+                await self._dm_received_handler(ctx, content)
+            except Exception:
+                log.exception(
+                    "DM pre-handler failed for %s; continuing to the turn",
+                    sender_hex[:16],
+                )
+
         lock = self._locks.get(sender_hex)
         try:
             async with lock:
