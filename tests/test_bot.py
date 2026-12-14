@@ -1275,6 +1275,51 @@ async def test_nip17_first_run_still_gates_on_start_time(tmp_path) -> None:
     assert seen == []
 
 
+async def test_dm_received_can_claim_the_dm(bot, other_pk_hex) -> None:
+    """A pre-handler returning True skips on_dm and never takes the lock."""
+    seen: list[str] = []
+
+    @bot.on_dm_received
+    async def pre(ctx, text):
+        seen.append(f"pre:{text}")
+        return text == "claim"
+
+    @bot.on_dm
+    async def h(ctx, text):
+        seen.append(f"dm:{text}")
+
+    await bot._route_inbound(
+        PublicKey.parse(other_pk_hex), other_pk_hex, "claim", "nip17",
+        event_id="ab" * 32,
+    )
+    assert seen == ["pre:claim"]
+
+    await bot._route_inbound(
+        PublicKey.parse(other_pk_hex), other_pk_hex, "pass", "nip17",
+        event_id="cd" * 32,
+    )
+    assert seen == ["pre:claim", "pre:pass", "dm:pass"]
+
+
+async def test_dm_received_failure_does_not_block_the_turn(bot, other_pk_hex) -> None:
+    """A broken pre-handler must never swallow the DM."""
+    seen: list[str] = []
+
+    @bot.on_dm_received
+    async def pre(ctx, text):
+        raise RuntimeError("ack path down")
+
+    @bot.on_dm
+    async def h(ctx, text):
+        seen.append(text)
+
+    await bot._route_inbound(
+        PublicKey.parse(other_pk_hex), other_pk_hex, "hello", "nip17",
+        event_id="ab" * 32,
+    )
+    assert seen == ["hello"]
+
+
 # -- heartbeat loop ------------------------------------------------------------
 
 

@@ -365,11 +365,15 @@ class NostrBot:
         """Register a pre-handler that runs BEFORE the per-sender lock.
 
         Called for every user DM that survives dedup, before the turn lock
-        is acquired, so an acknowledgement (e.g. a 👀 reply) reaches the
-        sender immediately even while a long turn for that sender is still
-        running. The main `on_dm` handler still runs afterwards, serialized
-        per sender as before. Exceptions are logged and swallowed: a broken
-        pre-handler must never block the turn.
+        is acquired, so work that must not wait for an in-flight turn (an
+        acknowledgement, a `/stop`, a status read) can happen immediately.
+
+        Return ``True`` to claim the DM: the main `on_dm` handler is then not
+        called and the per-sender lock is never taken. Any other return value
+        (including ``None``) lets the DM continue to `on_dm` as usual.
+
+        Exceptions are logged and swallowed: a broken pre-handler must never
+        block the turn.
         """
         self._dm_received_handler = fn
         return fn
@@ -1081,15 +1085,19 @@ class NostrBot:
 
         # Pre-handler runs OUTSIDE the per-sender lock. The lock below is
         # held for the whole turn, so anything that must reach the sender
-        # promptly (an ack) has to happen here or it waits for the turn.
+        # promptly (an ack, a /stop, a status read) has to happen here or it
+        # waits for the turn. Returning True claims the DM outright.
         if self._dm_received_handler is not None:
+            claimed: Any = False
             try:
-                await self._dm_received_handler(ctx, content)
+                claimed = await self._dm_received_handler(ctx, content)
             except Exception:
                 log.exception(
                     "DM pre-handler failed for %s; continuing to the turn",
                     sender_hex[:16],
                 )
+            if claimed is True:
+                return
 
         lock = self._locks.get(sender_hex)
         try:
